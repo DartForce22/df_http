@@ -47,9 +47,8 @@ class DfApiClient {
 
   static Stream<bool> get onConnectivityChanged => _connectionController.stream;
 
-  ///This flag is used to determine whether the application can proceed with API calls,
-  /// or all API calls have to be paused until token refreshing is done
-  Completer<void>? _refreshCompleter;
+  /// The refresh attempt shared by requests waiting for a valid token.
+  Future<void>? _refreshFuture;
 
   /// Executes a HTTP GET request for the given [apiPath].
   ///
@@ -331,46 +330,40 @@ class DfApiClient {
   }
 
   Future<void> _ensureValidToken() async {
+    final refreshToken = httpApiConfig.refreshToken;
     if (!httpApiConfig.waitForTokenRefresh ||
-        httpApiConfig.refreshToken == null ||
+        refreshToken == null ||
         !httpApiConfig.authorizationPresent()) {
       return;
     }
-    // If a refresh is already happening, code execution MUST wait.
-    while (_refreshCompleter != null) {
-      await _refreshCompleter?.future;
+
+    final inFlightRefresh = _refreshFuture;
+    if (inFlightRefresh != null) {
+      return inFlightRefresh;
     }
 
-    //THE CHECK
-    if (JwtDecoder.isExpired(httpApiConfig.getAuthorizationToken())) {
-      // Create the completer IMMEDIATELY before calling any 'await'.
-      // Dart is single-threaded, no other code can run between
-      _refreshCompleter = Completer<void>();
+    if (!JwtDecoder.isExpired(httpApiConfig.getAuthorizationToken())) {
+      return;
+    }
 
-      try {
-        //THE ASYNC WORK
-        //Any other request that enters now
-        //will see _refreshCompleter != null and hit the 'while' loop above.
-        var res = await httpApiConfig.refreshToken!().timeout(
-          const Duration(seconds: 20),
-          onTimeout: () => throw TimeoutException("Token refresh timed out"),
-        );
+    // Publish the shared future before invoking application code.
+    return _refreshFuture = Future<void>.microtask(() async {
+      const timeout = Duration(seconds: 20);
+      final result = await refreshToken().timeout(
+        timeout,
+        onTimeout: () => throw TimeoutException('Token refresh timed out', timeout),
+      );
 
-        switch (res) {
-          case Success(value: final token):
-            Logger.log("REFRESHING TOKEN SUCCESSFUL", type: LogType.api);
-            //Update the headers so the next calls in line don't refresh!
-            httpApiConfig.addHeaderParameters({HttpHeaders.authorizationHeader: "Bearer $token"});
-            break;
-          case Failure(exception: Exception e):
-            throw TimeoutException("Token refresh failed $e");
-        }
-      } finally {
-        //THE RELEASE
-        _refreshCompleter?.complete();
-        _refreshCompleter = null;
+      switch (result) {
+        case Success(value: final token):
+          httpApiConfig.addHeaderParameters({HttpHeaders.authorizationHeader: 'Bearer $token'});
+          Logger.log('REFRESHING TOKEN SUCCESSFUL', type: LogType.api);
+        case Failure(exception: final exception):
+          throw exception;
       }
-    }
+    }).whenComplete(() {
+      _refreshFuture = null;
+    });
   }
 
   /// Close underlying resources used by this client.

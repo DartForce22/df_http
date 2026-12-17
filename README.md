@@ -4,7 +4,7 @@ A robust, production-ready HTTP client wrapper for Dart and Flutter. Built on to
 
 ## 🚀 Features
 
-- **Single-Flight Token Refresh**: Prevents "thundering herd" issues. If multiple requests trigger a token refresh simultaneously, only one refresh call is made while others wait securely via a `Completer` lock.
+- **Single-Flight Token Refresh** — Overlapping requests on one client share the same refresh attempt and receive the same outcome. Callback failures propagate as their original exceptions. A refresh that exceeds the 20-second deadline completes with a `TimeoutException`.
 - **Exponential Backoff with Jitter**: Retry logic for gateway/server errors (502, 503, 504) to reduce server strain and increase success rates.
 - **Decoupled Connectivity Logic**: Inject your own internet connection checks, making the client highly testable and adaptable to custom VPN or firewall environments.
 - **Stream-Based Status**: Real-time broadcast stream (`onConnectivityChanged`) to notify your UI when the device goes offline or comes back online.

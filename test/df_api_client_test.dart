@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:df_http/df_http.dart';
@@ -56,7 +57,7 @@ void main() {
 
       // 2. Trigger 5 calls simultaneously
       // Assuming you have a way to make JwtDecoder.isExpired return true for the test
-      await Future.wait([
+      final responses = await Future.wait([
         apiClient.get('/user'),
         apiClient.get('/settings'),
         apiClient.get('/notifications'),
@@ -71,8 +72,69 @@ void main() {
         reason: 'Refresh should be locked after the first call starts',
       );
       expect(config.getAuthorizationToken(), contains(longLivedToken));
+      expect(responses.map((response) => response?.statusCode), everyElement(200));
+      verify(() => mockClient.get(
+        any(),
+        headers: {HttpHeaders.authorizationHeader: 'Bearer $longLivedToken'},
+      )).called(5);
     },
   );
+
+  for (final callbackThrows in [false, true]) {
+    test('concurrent requests share a ${callbackThrows ? 'thrown' : 'returned'} refresh failure', () async {
+      final refreshStarted = Completer<void>();
+      final finishRefresh = Completer<void>();
+      final cause = Exception('Refresh rejected');
+      config.refreshToken = () async {
+        refreshCount++;
+        if (refreshCount == 1) {
+          refreshStarted.complete();
+          await finishRefresh.future;
+          if (callbackThrows) throw cause;
+          return Failure(cause);
+        }
+        return Success(longLivedToken);
+      };
+
+      final first = expectLater(apiClient.get('/first'), throwsA(same(cause)));
+      await refreshStarted.future;
+      final second = expectLater(apiClient.get('/second'), throwsA(same(cause)));
+      final third = expectLater(apiClient.get('/third'), throwsA(same(cause)));
+      finishRefresh.complete();
+      await Future.wait([first, second, third]);
+
+      expect(refreshCount, 1);
+      verifyZeroInteractions(mockClient);
+
+      when(() => mockClient.get(any(), headers: any(named: 'headers')))
+          .thenAnswer((_) async => http.Response('{}', 200));
+      expect((await apiClient.get('/later'))?.statusCode, 200);
+      expect(refreshCount, 2);
+      expect(config.getAuthorizationToken(), longLivedToken);
+    });
+  }
+
+  testWidgets('concurrent requests share a refresh deadline timeout', (tester) async {
+    final refresh = Completer<Result<String, Exception>>();
+    config.refreshToken = () {
+      refreshCount++;
+      return refresh.future;
+    };
+    final timeout = isA<TimeoutException>()
+        .having((error) => error.duration, 'duration', const Duration(seconds: 20));
+
+    final first = expectLater(apiClient.get('/first'), throwsA(timeout));
+    await tester.pump();
+    final second = expectLater(apiClient.get('/second'), throwsA(timeout));
+    await tester.pump(const Duration(seconds: 20));
+    await Future.wait([first, second]);
+
+    expect(refreshCount, 1);
+    verifyZeroInteractions(mockClient);
+    refresh.complete(Success(longLivedToken));
+    await tester.pump();
+    expect(config.getAuthorizationToken(), expiredToken);
+  });
 
   test('should NOT refresh if token is valid', () async {
     //Explicitly set the "good" state for this test
