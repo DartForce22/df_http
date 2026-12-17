@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:df_http/df_http.dart';
 import 'package:firebase_crashlytics/firebase_crashlytics.dart';
@@ -10,6 +11,8 @@ import 'package:http/http.dart';
 import '/utils/utils.dart';
 
 const List<int> _retryStatusCodes = [500, 501, 502, 503, 504];
+const _idempotentMethods = {'GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE'};
+const _abortConfirmationTimeout = Duration(seconds: 1);
 
 /// Centralized HTTP API client used for all network calls.
 ///
@@ -54,159 +57,166 @@ class DfApiClient {
   /// - Authorization headers
   /// - Timeout handling
   /// - Retry logic
-  Future<Response?> get(String apiPath) async {
-    Logger.log("--------> START OF GET API CALL <--------", type: LogType.api, tag: "DF-API-CLIENT");
-    Uri apiUri = _generateApiUri(apiPath);
-    return _processApiCall(
-      apiPath: apiPath,
-      httpApiConfig.maxRetryAttempts,
-      apiCall: (headers) async {
-        return await httpClient
-            .get(apiUri, headers: headers)
-            .timeout(
-              Duration(seconds: httpApiConfig.timeout),
-              onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
-            );
-      },
-    );
-  }
+  Future<Response?> get(String apiPath) => _sendRequest('GET', apiPath);
 
   /// Executes a HTTP POST request for the given [apiPath].
   ///
-  /// If [jsonEncodeBody] is `true`, the [body] will be JSON-encoded
-  /// before sending.
-  Future<Response?> post(String apiPath, {Object? body, bool jsonEncodeBody = true}) async {
-    Logger.log("--------> START OF POST API CALL <--------", type: LogType.api, tag: "DF-API-CLIENT");
-    Object? requestBody = body;
-
-    if (jsonEncodeBody && body != null) {
-      requestBody = jsonEncode(body);
-    }
-    Uri apiUri = _generateApiUri(apiPath);
-    return _processApiCall(
-      apiPath: apiPath,
-      httpApiConfig.maxRetryAttempts,
-      apiCall: (headers) async {
-        return await httpClient
-            .post(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
-            .timeout(
-              Duration(seconds: httpApiConfig.timeout),
-              onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
-            );
-      },
-    );
-  }
+  /// By default, [body] is JSON-encoded. Set [jsonEncodeBody] to false to send it as-is.
+  /// Set [retrySafe] only when the server guarantees replay is safe, for example
+  /// when it deduplicates requests using the same idempotency key.
+  Future<Response?> post(
+    String apiPath, {
+    Object? body,
+    bool jsonEncodeBody = true,
+    bool retrySafe = false,
+  }) => _sendRequest('POST', apiPath, body: body, jsonEncodeBody: jsonEncodeBody, retrySafe: retrySafe);
 
   /// Executes a HTTP PATCH request for the given [apiPath].
   ///
-  /// If [jsonEncodeBody] is `true`, the [body] will be JSON-encoded.
-  Future<Response?> patch(String apiPath, {Object? body, bool jsonEncodeBody = true}) async {
-    Logger.log("--------> START OF PATCH API CALL <--------", type: LogType.api, tag: "DF-API-CLIENT");
-    Object? requestBody = body;
-
-    if (jsonEncodeBody && body != null) {
-      requestBody = jsonEncode(body);
-    }
-
-    Uri apiUri = _generateApiUri(apiPath);
-    return _processApiCall(
-      apiPath: apiPath,
-      httpApiConfig.maxRetryAttempts,
-      apiCall: (headers) async {
-        return await httpClient
-            .patch(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
-            .timeout(
-              Duration(seconds: httpApiConfig.timeout),
-              onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
-            );
-      },
-    );
-  }
+  /// [retrySafe] has the same replay guarantee as in [post].
+  Future<Response?> patch(
+    String apiPath, {
+    Object? body,
+    bool jsonEncodeBody = true,
+    bool retrySafe = false,
+  }) => _sendRequest('PATCH', apiPath, body: body, jsonEncodeBody: jsonEncodeBody, retrySafe: retrySafe);
 
   /// Executes a HTTP PUT request for the given [apiPath].
   ///
   /// If [jsonEncodeBody] is `true`, the [body] will be JSON-encoded.
-  Future<Response?> put(String apiPath, {Object? body, bool jsonEncodeBody = true}) async {
-    Logger.log("--------> START OF PUT API CALL <--------", type: LogType.api, tag: "DF-API-CLIENT");
-    Object? requestBody = body;
-
-    if (jsonEncodeBody && body != null) {
-      requestBody = jsonEncode(body);
-    }
-
-    Uri apiUri = _generateApiUri(apiPath);
-    return _processApiCall(
-      apiPath: apiPath,
-      httpApiConfig.maxRetryAttempts,
-      apiCall: (headers) async {
-        return await httpClient
-            .put(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
-            .timeout(
-              Duration(seconds: httpApiConfig.timeout),
-              onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
-            );
-      },
-    );
-  }
+  Future<Response?> put(String apiPath, {Object? body, bool jsonEncodeBody = true}) =>
+      _sendRequest('PUT', apiPath, body: body, jsonEncodeBody: jsonEncodeBody);
 
   /// Executes a HTTP DELETE request for the given [apiPath].
   ///
   /// Supports an optional request body and JSON encoding.
-  Future<Response?> delete(String apiPath, {Object? body, bool jsonEncodeBody = true}) async {
-    Object? requestBody = body;
-
-    if (jsonEncodeBody && body != null) {
-      requestBody = jsonEncode(body);
-    }
-    Uri apiUri = _generateApiUri(apiPath);
-    return _processApiCall(
-      apiPath: apiPath,
-      httpApiConfig.maxRetryAttempts,
-      apiCall: (headers) async {
-        return await httpClient
-            .delete(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
-            .timeout(
-              Duration(seconds: httpApiConfig.timeout),
-              onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
-            );
-      },
-    );
-  }
+  Future<Response?> delete(String apiPath, {Object? body, bool jsonEncodeBody = true}) =>
+      _sendRequest('DELETE', apiPath, body: body, jsonEncodeBody: jsonEncodeBody);
 
   /// Executes a HTTP Multipart request for the given [apiPath] and [method].
   ///
-  /// Supports an optional [fields] and [files].
+  /// Use [filesFactory] to create fresh files with equivalent contents for each
+  /// attempt. Requests with non-empty [files] are sent once because the file
+  /// streams are single-use. [retrySafe] has the same guarantee as in [post].
   Future<Response?> multipart(
     String method,
     String apiPath, {
     Map<String, String>? fields,
     List<MultipartFile>? files,
+    List<MultipartFile> Function()? filesFactory,
+    bool retrySafe = false,
   }) async {
-    Uri apiUri = _generateApiUri(apiPath);
+    if (files != null && filesFactory != null) {
+      throw ArgumentError('Provide either files or filesFactory.');
+    }
+    final requestFields = Map<String, String>.of(fields ?? const {});
+    final requestFiles = List<MultipartFile>.of(files ?? const []);
+    final apiUri = _generateApiUri(apiPath);
 
     return _processApiCall(
-      httpApiConfig.maxRetryAttempts,
+      requestFiles.isEmpty ? _retryCountFor(method, retrySafe: retrySafe) : 0,
       apiPath: apiPath,
-      apiCall: (headers) async {
-        final request = MultipartRequest(method, apiUri);
+      createRequest: (headers, abortTrigger) => AbortableMultipartRequest(method, apiUri, abortTrigger: abortTrigger)
+        ..headers.addAll(headers)
+        ..fields.addAll(requestFields)
+        ..files.addAll(filesFactory?.call() ?? requestFiles),
+    );
+  }
 
-        request.headers.addAll(headers);
-
-        if (fields != null) {
-          request.fields.addAll(fields);
+  Future<Response?> _sendRequest(
+    String method,
+    String apiPath, {
+    Object? body,
+    bool jsonEncodeBody = true,
+    bool retrySafe = false,
+  }) async {
+    Logger.log('--------> START OF $method API CALL <--------', type: LogType.api, tag: 'DF-API-CLIENT');
+    final apiUri = _generateApiUri(apiPath);
+    final requestBody = switch (body) {
+      null => null,
+      _ when jsonEncodeBody => jsonEncode(body),
+      List values => List<int>.of(values.cast<int>()),
+      Map fields => Map<String, String>.of(fields.cast<String, String>()),
+      _ => body,
+    };
+    return _processApiCall(
+      _retryCountFor(method, retrySafe: retrySafe),
+      apiPath: apiPath,
+      createRequest: (headers, abortTrigger) {
+        final request = AbortableRequest(method, apiUri, abortTrigger: abortTrigger)
+          ..headers.addAll(headers);
+        final encoding = httpApiConfig.encoding;
+        if (encoding != null && method != 'GET') request.encoding = encoding;
+        switch (requestBody) {
+          case null:
+            break;
+          case String text:
+            request.body = text;
+          case List<int> bytes:
+            request.bodyBytes = bytes;
+          case Map<String, String> fields:
+            request.bodyFields = fields;
+          default:
+            throw ArgumentError.value(body, 'body', 'Unsupported request body');
         }
-        if (files != null) {
-          request.files.addAll(files);
-        }
-
-        final streamedResponse = await httpClient
-            .send(request)
-            .timeout(
-              Duration(seconds: httpApiConfig.timeout),
-              onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
-            );
-        return await Response.fromStream(streamedResponse);
+        return request;
       },
+    );
+  }
+
+  int _retryCountFor(String method, {required bool retrySafe}) {
+    final canReplay = retrySafe || _idempotentMethods.contains(method);
+    return httpApiConfig.retryApiCall && canReplay ? httpApiConfig.maxRetryAttempts : 0;
+  }
+
+  Future<Response> _sendAttempt(BaseRequest request, Completer<void> abort) {
+    final timeout = Duration(seconds: httpApiConfig.timeout);
+    final attempt = _readResponse(request, abort.future);
+    return attempt.timeout(timeout, onTimeout: () async {
+      abort.complete();
+      // Custom clients may ignore abortTrigger. Only retry once this attempt
+      // finishes or confirms it was aborted. Bound the wait for confirmation.
+      final stopped = await attempt
+          .then<bool>((_) => true, onError: (Object error, StackTrace _) => error is RequestAbortedException)
+          .timeout(_abortConfirmationTimeout, onTimeout: () => false);
+      throw _RequestTimeout(request.url, timeout, canRetry: stopped);
+    });
+  }
+
+  Future<Response> _readResponse(BaseRequest request, Future<void> abortTrigger) async {
+    final response = await httpClient.send(request);
+    final bytes = BytesBuilder(copy: false);
+    final received = Completer<void>();
+    final subscription = response.stream.listen(
+      bytes.add,
+      onError: (Object error, StackTrace stack) {
+        if (!received.isCompleted) received.completeError(error, stack);
+      },
+      onDone: () {
+        if (!received.isCompleted) received.complete();
+      },
+    );
+    try {
+      await Future.any([
+        received.future,
+        abortTrigger.then<void>((_) => throw RequestAbortedException(request.url)),
+      ]);
+    } finally {
+      try {
+        await subscription.cancel();
+      } catch (error, stack) {
+        Error.throwWithStackTrace(_ResponseCancellationException(error), stack);
+      }
+    }
+
+    return Response.bytes(
+      bytes.takeBytes(),
+      response.statusCode,
+      request: response.request,
+      headers: response.headers,
+      isRedirect: response.isRedirect,
+      persistentConnection: response.persistentConnection,
+      reasonPhrase: response.reasonPhrase,
     );
   }
 
@@ -222,7 +232,7 @@ class DfApiClient {
   /// [retryCount] determines how many retry attempts are still allowed.
   Future<Response?> _processApiCall(
     int retryCount, {
-    required Future<Response> Function(Map<String, String> headers) apiCall,
+    required BaseRequest Function(Map<String, String> headers, Future<void> abortTrigger) createRequest,
     required String apiPath,
     int? authenticationGeneration,
   }) async {
@@ -246,12 +256,11 @@ class DfApiClient {
       headers[authorization] = httpApiConfig.headers[authorization]!;
     }
 
-    // Exponential backoff with jitter
-    var retryPauseDurationMs = httpApiConfig.calculateRetryWaitingPeriod(retryCount);
-
+    final abort = Completer<void>();
+    final request = createRequest(Map.of(headers), abort.future);
     httpApiConfig.checkAuthenticationGeneration(generation);
     try {
-      res = await apiCall(Map.of(headers));
+      res = await _sendAttempt(request, abort);
     } catch (e, s) {
       if (e is SocketException) {
         // Notify UI that we lost connection
@@ -300,37 +309,37 @@ class DfApiClient {
         tag: "DF-API-CLIENT",
       );
 
-      if (retryCount == 0) {
+      if (retryCount <= 0 ||
+          e is RequestAbortedException ||
+          e is _ResponseCancellationException ||
+          e is _RequestTimeout && !e.canRetry) {
         rethrow;
       }
     }
 
-    // Retry on gateway/server errors
-    if (res == null || _retryStatusCodes.contains(res.statusCode)) {
-      //If API call failed, this will retry API request
-      if (retryCount > 0) {
-        httpApiConfig.checkAuthenticationGeneration(generation);
-        Logger.log(
-          '--------> RETRY API CALL AFTER $retryPauseDurationMs milliseconds - $retryCount RETRIES LEFT',
-          type: LogType.warning,
-          tag: "DF-API-CLIENT",
-        );
+    if (retryCount > 0 && (res == null || _retryStatusCodes.contains(res.statusCode))) {
+      httpApiConfig.checkAuthenticationGeneration(generation);
+      final retryPauseDurationMs = httpApiConfig.calculateRetryWaitingPeriod(retryCount);
+      Logger.log(
+        '--------> RETRY API CALL AFTER $retryPauseDurationMs milliseconds - $retryCount RETRIES LEFT',
+        type: LogType.warning,
+        tag: "DF-API-CLIENT",
+      );
 
-        await tryRecordException(
-          exception: Exception(
-            '-------->STATUS CODE (${res?.statusCode}) RETRY API PATH=($apiPath) CALL AFTER $retryPauseDurationMs milliseconds - $retryCount RETRIES LEFT',
-          ),
-          body: res?.body,
-        );
+      await tryRecordException(
+        exception: Exception(
+          '-------->STATUS CODE (${res?.statusCode}) RETRY API PATH=($apiPath) CALL AFTER $retryPauseDurationMs milliseconds - $retryCount RETRIES LEFT',
+        ),
+        body: res?.body,
+      );
 
-        await Future<void>.delayed(Duration(milliseconds: retryPauseDurationMs));
-        return _processApiCall(
-          retryCount - 1,
-          apiPath: apiPath,
-          apiCall: apiCall,
-          authenticationGeneration: generation,
-        );
-      }
+      await Future<void>.delayed(Duration(milliseconds: retryPauseDurationMs));
+      return _processApiCall(
+        retryCount - 1,
+        apiPath: apiPath,
+        createRequest: createRequest,
+        authenticationGeneration: generation,
+      );
     }
     Logger.log("--------> API RESPONSE STATUS CODE ${res?.statusCode}", type: LogType.api, tag: "DF-API-CLIENT");
     Logger.log("--------> END OF API CALL <--------\n", type: LogType.api, tag: "DF-API-CLIENT");
@@ -384,4 +393,20 @@ class DfApiClient {
       }
     }
   }
+}
+
+class _RequestTimeout extends TimeoutException {
+  _RequestTimeout(Uri uri, Duration duration, {required this.canRetry})
+    : super('HTTP request timed out for $uri', duration);
+
+  final bool canRetry;
+}
+
+class _ResponseCancellationException implements Exception {
+  _ResponseCancellationException(this.cause);
+
+  final Object cause;
+
+  @override
+  String toString() => 'HTTP response cancellation failed: $cause';
 }

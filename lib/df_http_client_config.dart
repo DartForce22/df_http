@@ -28,8 +28,8 @@ class DfHttpClientConfig {
   ///
   /// - [encoding]: Optional request/response encoding (e.g. UTF-8).
   /// - [headers]: Default headers added to every request.
-  /// - [timeout]: Request timeout in seconds (default: 10).
-  /// - [retryApiCall]: Whether failed API calls should automatically retry.
+  /// - [timeout]: Per-attempt timeout in seconds, including the response body (default: 10).
+  /// - [retryApiCall]: Master switch for automatic retries of replayable requests.
   /// - [waitForTokenRefresh]: Whether requests should wait until token refresh completes.
   /// - [maxRetryAttempts]: Maximum number of retry attempts for failed requests.
   /// - [refreshToken]: Callback used to refresh the configured token when it expires.

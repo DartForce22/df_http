@@ -9,6 +9,8 @@ import 'package:mocktail/mocktail.dart';
 
 class MockClient extends Mock implements http.Client {}
 
+http.StreamedResponse response(int status) => http.StreamedResponse(Stream.value([123, 125]), status);
+
 class CallbackInterceptor extends DfHttpInterceptor {
   CallbackInterceptor(this.callback);
 
@@ -32,8 +34,7 @@ void main() {
       "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
 
   setUpAll(() {
-    // This tells mocktail: "If you need a dummy Uri, use this one"
-    registerFallbackValue(Uri.parse('https://example.com'));
+    registerFallbackValue(http.Request('GET', Uri.parse('https://example.com')));
   });
 
   setUp(() {
@@ -61,9 +62,7 @@ void main() {
     'concurrent calls across clients sharing a config refresh once',
     () async {
       // 1. Mock a standard response
-      when(
-        () => mockClient.get(any(), headers: any(named: 'headers')),
-      ).thenAnswer((_) async => http.Response('{"status": "ok"}', 200));
+      when(() => mockClient.send(any())).thenAnswer((_) async => response(200));
 
       final secondClient = DfApiClient(httpApiConfig: config, client: mockClient);
       final responses = await Future.wait([
@@ -82,10 +81,10 @@ void main() {
       );
       expect(config.getAuthorizationToken(), contains(longLivedToken));
       expect(responses.map((response) => response?.statusCode), everyElement(200));
-      verify(() => mockClient.get(
-        any(),
-        headers: {HttpHeaders.authorizationHeader: 'Bearer $longLivedToken'},
-      )).called(5);
+      final sent = verify(() => mockClient.send(captureAny())).captured.cast<http.BaseRequest>();
+      expect(sent, hasLength(5));
+      expect(sent.map((request) => request.headers[HttpHeaders.authorizationHeader]),
+          everyElement('Bearer $longLivedToken'));
     },
   );
 
@@ -115,8 +114,7 @@ void main() {
       expect(refreshCount, 1);
       verifyZeroInteractions(mockClient);
 
-      when(() => mockClient.get(any(), headers: any(named: 'headers')))
-          .thenAnswer((_) async => http.Response('{}', 200));
+      when(() => mockClient.send(any())).thenAnswer((_) async => response(200));
       expect((await apiClient.get('/later'))?.statusCode, 200);
       expect(refreshCount, 2);
       expect(config.getAuthorizationToken(), longLivedToken);
@@ -170,8 +168,7 @@ void main() {
   test('clearing and restoring the same header starts a new refresh generation', () async {
     final refreshes = List.generate(2, (_) => Completer<Result<String, Exception>>());
     config.refreshToken = () => refreshes[refreshCount++].future;
-    when(() => mockClient.get(any(), headers: any(named: 'headers')))
-        .thenAnswer((_) async => http.Response('{}', 200));
+    when(() => mockClient.send(any())).thenAnswer((_) async => response(200));
 
     final oldRequest = expectLater(
       apiClient.get('/old'),
@@ -196,7 +193,7 @@ void main() {
     refreshes.last.complete(Success(longLivedToken));
     await Future.wait([newRequest, queuedRequest]);
     expect(config.getAuthorizationToken(), longLivedToken);
-    verify(() => mockClient.get(any(), headers: any(named: 'headers'))).called(2);
+    verify(() => mockClient.send(any())).called(2);
   });
 
   test('a cloned config owns an independent refresh', () async {
@@ -207,8 +204,7 @@ void main() {
     };
     final clonedConfig = config.clone();
     final clonedClient = DfApiClient(httpApiConfig: clonedConfig, client: mockClient);
-    when(() => mockClient.get(any(), headers: any(named: 'headers')))
-        .thenAnswer((_) async => http.Response('{}', 200));
+    when(() => mockClient.send(any())).thenAnswer((_) async => response(200));
 
     final requests = Future.wait([apiClient.get('/first'), clonedClient.get('/second')]);
     await Future<void>.delayed(Duration.zero);
@@ -234,8 +230,7 @@ void main() {
     });
     config = config.copyWith(interceptors: [interceptor]);
     apiClient = DfApiClient(httpApiConfig: config, client: mockClient);
-    when(() => mockClient.get(any(), headers: any(named: 'headers')))
-        .thenAnswer((_) async => http.Response('{}', 200));
+    when(() => mockClient.send(any())).thenAnswer((_) async => response(200));
 
     final first = apiClient.get('/first');
     await firstEntered.future;
@@ -243,11 +238,11 @@ void main() {
     releaseFirst.complete();
     await first;
 
+    final sent = verify(() => mockClient.send(captureAny())).captured.cast<http.BaseRequest>();
+    expect(sent, hasLength(2));
     for (final (path, call) in [('first', 1), ('second', 2)]) {
-      verify(() => mockClient.get(
-        Uri.parse('https://api.example.com/$path'),
-        headers: {HttpHeaders.authorizationHeader: 'Bearer request-$call', 'x-request': '$call'},
-      )).called(1);
+      final request = sent.singleWhere((request) => request.url.path == '/$path');
+      expect(request.headers, {HttpHeaders.authorizationHeader: 'Bearer request-$call', 'x-request': '$call'});
     }
     expect(config.getAuthorizationToken(), expiredToken);
     expect(config.headers.containsKey('x-request'), isFalse);
@@ -287,8 +282,7 @@ void main() {
         await releaseRetry.future;
       },
     );
-    when(() => mockClient.get(any(), headers: any(named: 'headers')))
-        .thenAnswer((_) async => http.Response('{}', 503));
+    when(() => mockClient.send(any())).thenAnswer((_) async => response(503));
     final request = expectLater(
       apiClient.get('/first'),
       throwsA(isA<AuthenticationSessionChangedException>()),
@@ -298,7 +292,7 @@ void main() {
     releaseRetry.complete();
     await request;
 
-    verify(() => mockClient.get(any(), headers: any(named: 'headers'))).called(1);
+    verify(() => mockClient.send(any())).called(1);
   });
 
   test('should NOT refresh if token is valid', () async {
@@ -306,8 +300,7 @@ void main() {
     config.replaceHeaders({
       HttpHeaders.authorizationHeader: "Bearer $longLivedToken",
     });
-    when(() => mockClient.get(any(), headers: any(named: 'headers')))
-        .thenAnswer((_) async => http.Response('{}', 200));
+    when(() => mockClient.send(any())).thenAnswer((_) async => response(200));
 
     await apiClient.get('/some-path');
 
@@ -325,8 +318,7 @@ void main() {
     apiClient = DfApiClient(httpApiConfig: config, client: mockClient);
 
     // Mock the initial call to throw a SocketException (triggering the check logic)
-    when(() => mockClient.get(any(), headers: any(named: 'headers')))
-        .thenThrow(const SocketException('No Network'));
+    when(() => mockClient.send(any())).thenThrow(const SocketException('No Network'));
 
     // The client should attempt to check connection 5 times and then throw
     expect(
@@ -354,8 +346,7 @@ void main() {
     // 3. Once connected is true, it proceeds to rethrow the exception (per current logic)
     //    or you can verify it finishes the loop.
 
-    when(() => mockClient.get(any(), headers: any(named: 'headers')))
-        .thenThrow(const SocketException('Connection lost'));
+    when(() => mockClient.send(any())).thenThrow(const SocketException('Connection lost'));
 
     try {
       await apiClient.get('/test');

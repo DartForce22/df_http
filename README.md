@@ -12,6 +12,14 @@ A robust, production-ready HTTP client wrapper for Dart and Flutter. Built on to
 - **Test-First Design**: Fully injectable dependencies (`http.Client`, `Random`, `internetConnectionCheck`) for deterministic unit testing.
 - **Custom Request Interceptors**: Easily inject auth tokens, headers, or logging globally.
 
+## Request retries and timeouts
+
+Set `retryApiCall: false` to disable automatic retries. With retries enabled, idempotent HTTP methods can retry automatically. Set `retrySafe: true` on a `post`, `patch`, or `multipart` call only when the server guarantees safe replay, for example by deduplicating attempts with the same idempotency key. If an interceptor supplies that key, it must reuse the same key on each attempt. Multipart requests with prebuilt files are single-use. Supply `filesFactory` to recreate equivalent file bodies for each attempt. [HTTP idempotency](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2)
+
+The timeout covers sending the request and reading its response body. On timeout the client signals a per-request abort and waits up to one additional second for the attempt to finish or confirm cancellation. If cancellation stays unconfirmed, the call throws `TimeoutException` without replaying the request. Aborting the client request does not roll back work the server has already started. [Abortable requests in `package:http`](https://pub.dev/packages/http/versions/1.6.0#aborting-requests)
+
+Injected `http.Client` implementations receive all calls through `send()` with an abortable request. Implement `send()` when supplying a client or test double. The default IO and browser clients support the abort trigger.
+
 ## Getting Started
 
 ### 1. Add Dependency
