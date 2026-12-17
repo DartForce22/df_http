@@ -8,7 +8,7 @@ import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/http.dart';
 
-import '/utils/utils.dart';
+import 'src/http_telemetry.dart';
 
 const List<int> _retryStatusCodes = [500, 501, 502, 503, 504];
 const _idempotentMethods = {'GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE'};
@@ -29,7 +29,8 @@ const _abortConfirmationTimeout = Duration(seconds: 1);
 class DfApiClient {
   /// Creates a new API client with the given HTTP configuration.
   DfApiClient({required this.httpApiConfig, http.Client? client, this.onErrorRecorded})
-    : httpClient = client ?? http.Client();
+    : _telemetry = HttpTelemetry(httpApiConfig.telemetryRoutes),
+      httpClient = client ?? http.Client();
 
   /// Use [DfApiClient] constructor instead.
   @Deprecated('Use [DfApiClient] constructor instead, copyWith will be removed in future versions.')
@@ -42,7 +43,9 @@ class DfApiClient {
 
   final http.Client httpClient;
 
-  /// Add a callback for recording errors to avoid Firebase dependency in tests
+  final HttpTelemetry _telemetry;
+
+  /// Receives the sanitized telemetry event and a null stack instead of Crashlytics.
   final Future<void> Function(Object error, StackTrace? stack)? onErrorRecorded;
 
   /// Global stream to notify the UI about internet connection status
@@ -115,7 +118,7 @@ class DfApiClient {
 
     return _processApiCall(
       requestFiles.isEmpty ? _retryCountFor(method, retrySafe: retrySafe) : 0,
-      apiPath: apiPath,
+      uri: apiUri,
       createRequest: (headers, abortTrigger) => AbortableMultipartRequest(method, apiUri, abortTrigger: abortTrigger)
         ..headers.addAll(headers)
         ..fields.addAll(requestFields)
@@ -130,7 +133,6 @@ class DfApiClient {
     bool jsonEncodeBody = true,
     bool retrySafe = false,
   }) async {
-    Logger.log('--------> START OF $method API CALL <--------', type: LogType.api, tag: 'DF-API-CLIENT');
     final apiUri = _generateApiUri(apiPath);
     final requestBody = switch (body) {
       null => null,
@@ -141,7 +143,7 @@ class DfApiClient {
     };
     return _processApiCall(
       _retryCountFor(method, retrySafe: retrySafe),
-      apiPath: apiPath,
+      uri: apiUri,
       createRequest: (headers, abortTrigger) {
         final request = AbortableRequest(method, apiUri, abortTrigger: abortTrigger)
           ..headers.addAll(headers);
@@ -157,7 +159,7 @@ class DfApiClient {
           case Map<String, String> fields:
             request.bodyFields = fields;
           default:
-            throw ArgumentError.value(body, 'body', 'Unsupported request body');
+            throw ArgumentError('Unsupported request body');
         }
         return request;
       },
@@ -179,7 +181,7 @@ class DfApiClient {
       final stopped = await attempt
           .then<bool>((_) => true, onError: (Object error, StackTrace _) => error is RequestAbortedException)
           .timeout(_abortConfirmationTimeout, onTimeout: () => false);
-      throw _RequestTimeout(request.url, timeout, canRetry: stopped);
+      throw _RequestTimeout(timeout, canRetry: stopped);
     });
   }
 
@@ -199,13 +201,13 @@ class DfApiClient {
     try {
       await Future.any([
         received.future,
-        abortTrigger.then<void>((_) => throw RequestAbortedException(request.url)),
+        abortTrigger.then<void>((_) => throw RequestAbortedException()),
       ]);
     } finally {
       try {
         await subscription.cancel();
-      } catch (error, stack) {
-        Error.throwWithStackTrace(_ResponseCancellationException(error), stack);
+      } catch (_, stack) {
+        Error.throwWithStackTrace(const _ResponseCancellationException(), stack);
       }
     }
 
@@ -233,10 +235,9 @@ class DfApiClient {
   Future<Response?> _processApiCall(
     int retryCount, {
     required BaseRequest Function(Map<String, String> headers, Future<void> abortTrigger) createRequest,
-    required String apiPath,
+    required Uri uri,
     int? authenticationGeneration,
   }) async {
-    Logger.log("--------> PROCESSING API CALL", type: LogType.api, tag: "DF-API-CLIENT");
     Response? res;
 
     final generation = authenticationGeneration ?? httpApiConfig.authenticationGeneration;
@@ -261,7 +262,7 @@ class DfApiClient {
     httpApiConfig.checkAuthenticationGeneration(generation);
     try {
       res = await _sendAttempt(request, abort);
-    } catch (e, s) {
+    } catch (e) {
       if (e is SocketException) {
         // Notify UI that we lost connection
         _connectionController.add(false);
@@ -286,28 +287,21 @@ class DfApiClient {
           //Checks again if there is internet connection
           connected = await httpApiConfig.hasInternetConnection();
 
-          Logger.log('--------> CHECKING INTERNET CONNECTION', type: LogType.warning, tag: "DF-API-CLIENT");
+          _telemetry.event(HttpTelemetryKind.checkingConnectivity, uri: uri).log();
         }
 
         if (connected) {
           // Notify UI that we are back online
           _connectionController.add(true);
         } else {
-          Logger.log('No internet after $maxConnectionCheckingAttempts attempts', type: LogType.error);
-          // either rethrow a SocketException or return null to let caller handle
-          throw SocketException('No internet connection');
+          _telemetry.event(HttpTelemetryKind.networkUnavailable, uri: uri).log();
+          throw const SocketException('No internet connection');
         }
 
-        await tryRecordException(exception: e, stack: s);
+        await _recordTelemetry(_telemetry.event(HttpTelemetryKind.networkFailure, uri: uri));
+      } else {
+        _telemetry.event(HttpTelemetryKind.requestFailure, uri: uri).log();
       }
-      final body = res?.body ?? '';
-      final snippet = body.length > 200 ? '${body.substring(0, 200)}... (truncated)' : body;
-
-      Logger.log(
-        '--------> $e \n API CALL EXCEPTION \n RESPONSE BODY= $snippet',
-        type: LogType.error,
-        tag: "DF-API-CLIENT",
-      );
 
       if (retryCount <= 0 ||
           e is RequestAbortedException ||
@@ -320,37 +314,27 @@ class DfApiClient {
     if (retryCount > 0 && (res == null || _retryStatusCodes.contains(res.statusCode))) {
       httpApiConfig.checkAuthenticationGeneration(generation);
       final retryPauseDurationMs = httpApiConfig.calculateRetryWaitingPeriod(retryCount);
-      Logger.log(
-        '--------> RETRY API CALL AFTER $retryPauseDurationMs milliseconds - $retryCount RETRIES LEFT',
-        type: LogType.warning,
-        tag: "DF-API-CLIENT",
-      );
-
-      await tryRecordException(
-        exception: Exception(
-          '-------->STATUS CODE (${res?.statusCode}) RETRY API PATH=($apiPath) CALL AFTER $retryPauseDurationMs milliseconds - $retryCount RETRIES LEFT',
-        ),
-        body: res?.body,
-      );
+      await _recordTelemetry(_telemetry.event(HttpTelemetryKind.retry, uri: uri, statusCode: res?.statusCode));
 
       await Future<void>.delayed(Duration(milliseconds: retryPauseDurationMs));
       return _processApiCall(
         retryCount - 1,
-        apiPath: apiPath,
+        uri: uri,
         createRequest: createRequest,
         authenticationGeneration: generation,
       );
     }
-    Logger.log("--------> API RESPONSE STATUS CODE ${res?.statusCode}", type: LogType.api, tag: "DF-API-CLIENT");
-    Logger.log("--------> END OF API CALL <--------\n", type: LogType.api, tag: "DF-API-CLIENT");
+    _telemetry.event(HttpTelemetryKind.response, uri: uri, statusCode: res?.statusCode).log();
     return res;
   }
 
   /// Builds the full request [Uri] from the base API URL and [apiPath].
   Uri _generateApiUri(String apiPath) {
-    Logger.log("--------> GENERATING API URL", type: LogType.api, tag: "DF-API-CLIENT");
-    Logger.log("--------> API URL '${httpApiConfig.baseApiUrl}$apiPath'", type: LogType.api, tag: "DF-API-CLIENT");
-    return Uri.parse('${httpApiConfig.baseApiUrl}$apiPath');
+    try {
+      return Uri.parse('${httpApiConfig.baseApiUrl}$apiPath');
+    } on FormatException {
+      throw const FormatException('Invalid API URI');
+    }
   }
 
   /// Close underlying resources used by this client.
@@ -358,55 +342,39 @@ class DfApiClient {
   void dispose() {
     try {
       httpClient.close();
-      Logger.log("DF-API-CLIENT httpClient closed", type: LogType.api, tag: "DF-API-CLIENT");
-    } catch (e) {
-      Logger.log("Failed closing httpClient: $e", type: LogType.warning, tag: "DF-API-CLIENT");
+    } catch (_) {
+      _telemetry.event(HttpTelemetryKind.clientCloseFailure).log();
     }
   }
 
-  /// Attempts to log an exception to an external monitoring service.
-  ///
-  /// If [onErrorRecorded] is provided in the constructor, the exception
-  /// will be passed to that callback (ideal for unit testing or custom logging).
-  ///
-  /// Otherwise, it defaults to logging via **Firebase Crashlytics** with
-  /// the 'df_http' tag. Failures during the logging process itself are
-  /// caught and printed to the [Logger] to prevent the app from crashing
-  /// while trying to report an error.
-  ///
-  /// Parameters:
-  /// - [exception]: The error object encountered during the API call.
-  /// - [stack]: The stack trace associated with the error for easier debugging.
-  Future<void> tryRecordException({required Exception exception, StackTrace? stack, String? body}) async {
-    if (onErrorRecorded != null) {
-      await onErrorRecorded!(exception, stack);
-    } else {
-      try {
-        await FirebaseCrashlytics.instance.recordError(
-          exception,
-          stack,
-          reason: body ?? 'a non-fatal error',
-          information: ['df_http'],
-        );
-      } catch (e) {
-        Logger.log("Failed logging to firebase crashlytics: $e", type: LogType.warning);
+  /// Records a generic event. The legacy payload arguments are omitted from telemetry.
+  Future<void> tryRecordException({required Exception exception, StackTrace? stack, String? body}) =>
+      _recordTelemetry(_telemetry.event(HttpTelemetryKind.reportedError));
+
+  Future<void> _recordTelemetry(HttpTelemetryEvent event) async {
+    event.log();
+    try {
+      final recorder = onErrorRecorded;
+      if (recorder != null) {
+        await recorder(event, null);
+      } else {
+        await FirebaseCrashlytics.instance.recordError(event, null, printDetails: false);
       }
+    } catch (_) {
+      _telemetry.event(HttpTelemetryKind.reportingFailure).log();
     }
   }
 }
 
 class _RequestTimeout extends TimeoutException {
-  _RequestTimeout(Uri uri, Duration duration, {required this.canRetry})
-    : super('HTTP request timed out for $uri', duration);
+  _RequestTimeout(Duration duration, {required this.canRetry}) : super('HTTP request timed out', duration);
 
   final bool canRetry;
 }
 
 class _ResponseCancellationException implements Exception {
-  _ResponseCancellationException(this.cause);
-
-  final Object cause;
+  const _ResponseCancellationException();
 
   @override
-  String toString() => 'HTTP response cancellation failed: $cause';
+  String toString() => 'HTTP response cancellation failed';
 }

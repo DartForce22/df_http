@@ -32,6 +32,7 @@ class DfHttpClientConfig {
   /// - [retryApiCall]: Master switch for automatic retries of replayable requests.
   /// - [waitForTokenRefresh]: Whether requests should wait until token refresh completes.
   /// - [maxRetryAttempts]: Maximum number of retry attempts for failed requests.
+  /// - [telemetryRoutes]: Allowlisted URI path templates mapped to static route identifiers.
   /// - [refreshToken]: Callback used to refresh the configured token when it expires.
   /// - [maxDelayMs]: Represent the maximum waiting time on API retry. Default set to _60000ms_
   /// - [internetConnectionCheck] Check if the device is really connected to the internet by default it
@@ -50,10 +51,12 @@ class DfHttpClientConfig {
     Future<Result<String, Exception>> Function()? refreshToken,
     this.maxDelayMs = 60000,
     this.interceptors = const [],
+    Map<String, String> telemetryRoutes = const {},
     Random? random,
     Future<bool> Function()? internetConnectionCheck,
   }) : _refreshToken = refreshToken,
        _rand = random ?? Random(),
+       telemetryRoutes = Map.unmodifiable(telemetryRoutes),
        hasInternetConnection =
            internetConnectionCheck ?? _hasInternetConnection {
     _headerValues.addAll(headers);
@@ -67,6 +70,7 @@ class DfHttpClientConfig {
   bool waitForTokenRefresh;
   final int maxRetryAttempts;
   final List<DfHttpInterceptor> interceptors;
+  final Map<String, String> telemetryRoutes;
 
   Future<bool> Function() hasInternetConnection;
 
@@ -202,6 +206,7 @@ class DfHttpClientConfig {
       maxRetryAttempts: maxRetryAttempts,
       refreshToken: refreshToken,
       interceptors: interceptors,
+      telemetryRoutes: telemetryRoutes,
     );
   }
 
@@ -215,6 +220,7 @@ class DfHttpClientConfig {
     int? maxRetryAttempts,
     Future<Result<String, Exception>> Function()? refreshToken,
     List<DfHttpInterceptor>? interceptors,
+    Map<String, String>? telemetryRoutes,
   }) {
     return DfHttpClientConfig(
       baseApiUrl: baseApiUrl ?? this.baseApiUrl,
@@ -226,6 +232,7 @@ class DfHttpClientConfig {
       timeout: timeout ?? this.timeout,
       waitForTokenRefresh: waitForTokenRefresh ?? this.waitForTokenRefresh,
       interceptors: [...?interceptors],
+      telemetryRoutes: telemetryRoutes ?? this.telemetryRoutes,
     );
   }
 

@@ -20,6 +20,19 @@ The timeout covers sending the request and reading its response body. On timeout
 
 Injected `http.Client` implementations receive all calls through `send()` with an abortable request. Implement `send()` when supplying a client or test double. The default IO and browser clients support the abort trigger.
 
+## HTTP telemetry
+
+Logs, Crashlytics reports, and `onErrorRecorded` receive a fixed event name, an optional allowlisted route identifier, and an optional HTTP status. Configure `telemetryRoutes` with static names and URI path templates, including any base URL path prefix. A `{name}` placeholder matches one path segment, and the first matching template wins. Unmatched routes omit the route field.
+
+```dart
+final config = DfHttpClientConfig(
+  baseApiUrl: 'https://api.example.com/v1',
+  telemetryRoutes: const {'/v1/orders/{id}': 'orders.detail'},
+);
+```
+
+For `/v1/orders/123?token=secret`, the route field is `orders.detail`. The client drops raw URLs, path values, headers, request and response bodies, exception messages, and caller-supplied stacks from telemetry. `onErrorRecorded` receives the formatted event and a null stack. Direct callers still receive response bodies and request errors to handle in their application code. [Firebase guidance on confidential data in logs](https://firebase.google.com/docs/crashlytics/flutter/customize-crash-reports#add_custom_log_messages)
+
 ## Getting Started
 
 ### 1. Add Dependency
@@ -67,12 +80,13 @@ Interceptors edit a header snapshot for each request attempt. If an interceptor 
 Use the built-in HTTP methods. df_http handles JSON encoding and common error retries under the hood.
 
 ```dart
-void fetchUserData() async {
+Future<String?> fetchUserData() async {
   final response = await apiClient.get('/v1/profile');
 
   if (response?.statusCode == 200) {
-    print('User Data: ${response?.body}');
+    return response?.body;
   }
+  return null;
 }
 ```
 
