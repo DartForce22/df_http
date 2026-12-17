@@ -2,11 +2,21 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:df_http/df_http.dart';
+import 'package:df_http/df_http_interceptor.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:mocktail/mocktail.dart';
 
 class MockClient extends Mock implements http.Client {}
+
+class CallbackInterceptor extends DfHttpInterceptor {
+  CallbackInterceptor(this.callback);
+
+  final Future<void> Function(Map<String, String>) callback;
+
+  @override
+  Future<void> onRequest(Map<String, String> headers) => callback(headers);
+}
 
 void main() {
   late MockClient mockClient;
@@ -48,20 +58,19 @@ void main() {
   });
 
   test(
-    'Multiple concurrent calls should only trigger refreshToken ONCE',
+    'concurrent calls across clients sharing a config refresh once',
     () async {
       // 1. Mock a standard response
       when(
         () => mockClient.get(any(), headers: any(named: 'headers')),
       ).thenAnswer((_) async => http.Response('{"status": "ok"}', 200));
 
-      // 2. Trigger 5 calls simultaneously
-      // Assuming you have a way to make JwtDecoder.isExpired return true for the test
+      final secondClient = DfApiClient(httpApiConfig: config, client: mockClient);
       final responses = await Future.wait([
         apiClient.get('/user'),
-        apiClient.get('/settings'),
+        secondClient.get('/settings'),
         apiClient.get('/notifications'),
-        apiClient.get('/profile'),
+        secondClient.get('/profile'),
         apiClient.get('/balance'),
       ]);
 
@@ -134,6 +143,162 @@ void main() {
     refresh.complete(Success(longLivedToken));
     await tester.pump();
     expect(config.getAuthorizationToken(), expiredToken);
+  });
+
+  test('logout invalidates refresh waiters and a late token cannot restore authorization', () async {
+    final started = Completer<void>();
+    final oldRefresh = Completer<Result<String, Exception>>();
+    config.refreshToken = () {
+      started.complete();
+      return oldRefresh.future;
+    };
+    final secondClient = DfApiClient(httpApiConfig: config, client: mockClient);
+    final sessionChanged = throwsA(isA<AuthenticationSessionChangedException>());
+    final first = expectLater(apiClient.get('/first'), sessionChanged);
+    await started.future;
+    final second = expectLater(secondClient.get('/second'), sessionChanged);
+
+    expect(config.removeAuthorization(), isTrue);
+    await Future.wait([first, second]);
+    oldRefresh.complete(Success(longLivedToken));
+    await Future<void>.delayed(Duration.zero);
+
+    expect(config.authorizationPresent(), isFalse);
+    verifyZeroInteractions(mockClient);
+  });
+
+  test('clearing and restoring the same header starts a new refresh generation', () async {
+    final refreshes = List.generate(2, (_) => Completer<Result<String, Exception>>());
+    config.refreshToken = () => refreshes[refreshCount++].future;
+    when(() => mockClient.get(any(), headers: any(named: 'headers')))
+        .thenAnswer((_) async => http.Response('{}', 200));
+
+    final oldRequest = expectLater(
+      apiClient.get('/old'),
+      throwsA(isA<AuthenticationSessionChangedException>()),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(refreshCount, 1);
+    config.headers.clear();
+    config.headers['Authorization'] = 'Bearer $expiredToken';
+    await oldRequest;
+
+    final newRequest = apiClient.get('/new');
+    await Future<void>.delayed(Duration.zero);
+    expect(refreshCount, 2);
+    refreshes.first.complete(Success(longLivedToken));
+    await Future<void>.delayed(Duration.zero);
+    expect(config.getAuthorizationToken(), expiredToken);
+
+    final queuedRequest = apiClient.get('/queued');
+    await Future<void>.delayed(Duration.zero);
+    expect(refreshCount, 2);
+    refreshes.last.complete(Success(longLivedToken));
+    await Future.wait([newRequest, queuedRequest]);
+    expect(config.getAuthorizationToken(), longLivedToken);
+    verify(() => mockClient.get(any(), headers: any(named: 'headers'))).called(2);
+  });
+
+  test('a cloned config owns an independent refresh', () async {
+    final refresh = Completer<Result<String, Exception>>();
+    config.refreshToken = () {
+      refreshCount++;
+      return refresh.future;
+    };
+    final clonedConfig = config.clone();
+    final clonedClient = DfApiClient(httpApiConfig: clonedConfig, client: mockClient);
+    when(() => mockClient.get(any(), headers: any(named: 'headers')))
+        .thenAnswer((_) async => http.Response('{}', 200));
+
+    final requests = Future.wait([apiClient.get('/first'), clonedClient.get('/second')]);
+    await Future<void>.delayed(Duration.zero);
+    expect(refreshCount, 2);
+    refresh.complete(Success(longLivedToken));
+    await requests;
+    config.removeAuthorization();
+    expect(clonedConfig.getAuthorizationToken(), longLivedToken);
+  });
+
+  test('parallel interceptor edits stay in each request snapshot', () async {
+    final firstEntered = Completer<void>();
+    final releaseFirst = Completer<void>();
+    var calls = 0;
+    final interceptor = CallbackInterceptor((headers) async {
+      final call = ++calls;
+      headers['x-request'] = '$call';
+      headers['Authorization'] = 'Bearer request-$call';
+      if (call == 1) {
+        firstEntered.complete();
+        await releaseFirst.future;
+      }
+    });
+    config = config.copyWith(interceptors: [interceptor]);
+    apiClient = DfApiClient(httpApiConfig: config, client: mockClient);
+    when(() => mockClient.get(any(), headers: any(named: 'headers')))
+        .thenAnswer((_) async => http.Response('{}', 200));
+
+    final first = apiClient.get('/first');
+    await firstEntered.future;
+    await apiClient.get('/second');
+    releaseFirst.complete();
+    await first;
+
+    for (final (path, call) in [('first', 1), ('second', 2)]) {
+      verify(() => mockClient.get(
+        Uri.parse('https://api.example.com/$path'),
+        headers: {HttpHeaders.authorizationHeader: 'Bearer request-$call', 'x-request': '$call'},
+      )).called(1);
+    }
+    expect(config.getAuthorizationToken(), expiredToken);
+    expect(config.headers.containsKey('x-request'), isFalse);
+    expect(refreshCount, 0);
+  });
+
+  test('an interceptor paused during an account switch cannot send the old request', () async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    config = config.copyWith(interceptors: [CallbackInterceptor((_) async {
+      entered.complete();
+      await release.future;
+    })]);
+    apiClient = DfApiClient(httpApiConfig: config, client: mockClient);
+    final request = expectLater(
+      apiClient.get('/first'),
+      throwsA(isA<AuthenticationSessionChangedException>()),
+    );
+    await entered.future;
+    config.replaceHeaders({'Authorization': 'Bearer $longLivedToken'});
+    release.complete();
+    await request;
+
+    verifyZeroInteractions(mockClient);
+    expect(refreshCount, 0);
+  });
+
+  test('a retry cannot send the original request under the next session', () async {
+    final retryReported = Completer<void>();
+    final releaseRetry = Completer<void>();
+    config.headers[HttpHeaders.authorizationHeader] = 'Bearer $longLivedToken';
+    apiClient = DfApiClient(
+      httpApiConfig: config,
+      client: mockClient,
+      onErrorRecorded: (_, _) async {
+        retryReported.complete();
+        await releaseRetry.future;
+      },
+    );
+    when(() => mockClient.get(any(), headers: any(named: 'headers')))
+        .thenAnswer((_) async => http.Response('{}', 503));
+    final request = expectLater(
+      apiClient.get('/first'),
+      throwsA(isA<AuthenticationSessionChangedException>()),
+    );
+    await retryReported.future;
+    config.headers[HttpHeaders.authorizationHeader] = 'Bearer next-session';
+    releaseRetry.complete();
+    await request;
+
+    verify(() => mockClient.get(any(), headers: any(named: 'headers'))).called(1);
   });
 
   test('should NOT refresh if token is valid', () async {

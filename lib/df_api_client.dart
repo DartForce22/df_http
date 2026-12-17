@@ -47,9 +47,6 @@ class DfApiClient {
 
   static Stream<bool> get onConnectivityChanged => _connectionController.stream;
 
-  /// The refresh attempt shared by requests waiting for a valid token.
-  Future<void>? _refreshFuture;
-
   /// Executes a HTTP GET request for the given [apiPath].
   ///
   /// Applies:
@@ -63,9 +60,9 @@ class DfApiClient {
     return _processApiCall(
       apiPath: apiPath,
       httpApiConfig.maxRetryAttempts,
-      apiCall: () async {
+      apiCall: (headers) async {
         return await httpClient
-            .get(apiUri, headers: httpApiConfig.headers)
+            .get(apiUri, headers: headers)
             .timeout(
               Duration(seconds: httpApiConfig.timeout),
               onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
@@ -89,9 +86,9 @@ class DfApiClient {
     return _processApiCall(
       apiPath: apiPath,
       httpApiConfig.maxRetryAttempts,
-      apiCall: () async {
+      apiCall: (headers) async {
         return await httpClient
-            .post(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: httpApiConfig.headers)
+            .post(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
             .timeout(
               Duration(seconds: httpApiConfig.timeout),
               onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
@@ -115,9 +112,9 @@ class DfApiClient {
     return _processApiCall(
       apiPath: apiPath,
       httpApiConfig.maxRetryAttempts,
-      apiCall: () async {
+      apiCall: (headers) async {
         return await httpClient
-            .patch(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: httpApiConfig.headers)
+            .patch(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
             .timeout(
               Duration(seconds: httpApiConfig.timeout),
               onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
@@ -141,9 +138,9 @@ class DfApiClient {
     return _processApiCall(
       apiPath: apiPath,
       httpApiConfig.maxRetryAttempts,
-      apiCall: () async {
+      apiCall: (headers) async {
         return await httpClient
-            .put(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: httpApiConfig.headers)
+            .put(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
             .timeout(
               Duration(seconds: httpApiConfig.timeout),
               onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
@@ -165,9 +162,9 @@ class DfApiClient {
     return _processApiCall(
       apiPath: apiPath,
       httpApiConfig.maxRetryAttempts,
-      apiCall: () async {
+      apiCall: (headers) async {
         return await httpClient
-            .delete(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: httpApiConfig.headers)
+            .delete(apiUri, encoding: httpApiConfig.encoding, body: requestBody, headers: headers)
             .timeout(
               Duration(seconds: httpApiConfig.timeout),
               onTimeout: () => throw Exception("API Timeout exception, no response from the server for: $apiPath"),
@@ -190,10 +187,10 @@ class DfApiClient {
     return _processApiCall(
       httpApiConfig.maxRetryAttempts,
       apiPath: apiPath,
-      apiCall: () async {
+      apiCall: (headers) async {
         final request = MultipartRequest(method, apiUri);
 
-        request.headers.addAll(httpApiConfig.headers);
+        request.headers.addAll(headers);
 
         if (fields != null) {
           request.fields.addAll(fields);
@@ -225,24 +222,36 @@ class DfApiClient {
   /// [retryCount] determines how many retry attempts are still allowed.
   Future<Response?> _processApiCall(
     int retryCount, {
-    required Future<Response> Function() apiCall,
+    required Future<Response> Function(Map<String, String> headers) apiCall,
     required String apiPath,
+    int? authenticationGeneration,
   }) async {
     Logger.log("--------> PROCESSING API CALL", type: LogType.api, tag: "DF-API-CLIENT");
     Response? res;
 
+    final generation = authenticationGeneration ?? httpApiConfig.authenticationGeneration;
+    httpApiConfig.checkAuthenticationGeneration(generation);
+    final headers = httpApiConfig.snapshotHeaders();
+    const authorization = HttpHeaders.authorizationHeader;
+    final configuredAuthorization = headers[authorization];
     for (final interceptor in httpApiConfig.interceptors) {
-      await interceptor.onRequest(httpApiConfig.headers);
+      await interceptor.onRequest(headers);
+      httpApiConfig.checkAuthenticationGeneration(generation);
+    }
+
+    // Refresh only the default credential owned by this config.
+    if (configuredAuthorization != null && headers[authorization] == configuredAuthorization) {
+      await httpApiConfig.ensureValidAuthorization(generation);
+      httpApiConfig.checkAuthenticationGeneration(generation);
+      headers[authorization] = httpApiConfig.headers[authorization]!;
     }
 
     // Exponential backoff with jitter
     var retryPauseDurationMs = httpApiConfig.calculateRetryWaitingPeriod(retryCount);
 
-    // Handle token refresh if authorization is present and token is expired
-    await _ensureValidToken();
-
+    httpApiConfig.checkAuthenticationGeneration(generation);
     try {
-      res = await apiCall();
+      res = await apiCall(Map.of(headers));
     } catch (e, s) {
       if (e is SocketException) {
         // Notify UI that we lost connection
@@ -300,6 +309,7 @@ class DfApiClient {
     if (res == null || _retryStatusCodes.contains(res.statusCode)) {
       //If API call failed, this will retry API request
       if (retryCount > 0) {
+        httpApiConfig.checkAuthenticationGeneration(generation);
         Logger.log(
           '--------> RETRY API CALL AFTER $retryPauseDurationMs milliseconds - $retryCount RETRIES LEFT',
           type: LogType.warning,
@@ -314,7 +324,12 @@ class DfApiClient {
         );
 
         await Future<void>.delayed(Duration(milliseconds: retryPauseDurationMs));
-        return _processApiCall(apiPath: apiPath, retryCount - 1, apiCall: apiCall);
+        return _processApiCall(
+          retryCount - 1,
+          apiPath: apiPath,
+          apiCall: apiCall,
+          authenticationGeneration: generation,
+        );
       }
     }
     Logger.log("--------> API RESPONSE STATUS CODE ${res?.statusCode}", type: LogType.api, tag: "DF-API-CLIENT");
@@ -327,43 +342,6 @@ class DfApiClient {
     Logger.log("--------> GENERATING API URL", type: LogType.api, tag: "DF-API-CLIENT");
     Logger.log("--------> API URL '${httpApiConfig.baseApiUrl}$apiPath'", type: LogType.api, tag: "DF-API-CLIENT");
     return Uri.parse('${httpApiConfig.baseApiUrl}$apiPath');
-  }
-
-  Future<void> _ensureValidToken() async {
-    final refreshToken = httpApiConfig.refreshToken;
-    if (!httpApiConfig.waitForTokenRefresh ||
-        refreshToken == null ||
-        !httpApiConfig.authorizationPresent()) {
-      return;
-    }
-
-    final inFlightRefresh = _refreshFuture;
-    if (inFlightRefresh != null) {
-      return inFlightRefresh;
-    }
-
-    if (!JwtDecoder.isExpired(httpApiConfig.getAuthorizationToken())) {
-      return;
-    }
-
-    // Publish the shared future before invoking application code.
-    return _refreshFuture = Future<void>.microtask(() async {
-      const timeout = Duration(seconds: 20);
-      final result = await refreshToken().timeout(
-        timeout,
-        onTimeout: () => throw TimeoutException('Token refresh timed out', timeout),
-      );
-
-      switch (result) {
-        case Success(value: final token):
-          httpApiConfig.addHeaderParameters({HttpHeaders.authorizationHeader: 'Bearer $token'});
-          Logger.log('REFRESHING TOKEN SUCCESSFUL', type: LogType.api);
-        case Failure(exception: final exception):
-          throw exception;
-      }
-    }).whenComplete(() {
-      _refreshFuture = null;
-    });
   }
 
   /// Close underlying resources used by this client.

@@ -4,7 +4,7 @@ A robust, production-ready HTTP client wrapper for Dart and Flutter. Built on to
 
 ## 🚀 Features
 
-- **Single-Flight Token Refresh** — Overlapping requests on one client share the same refresh attempt and receive the same outcome. Callback failures propagate as their original exceptions. A refresh that exceeds the 20-second deadline completes with a `TimeoutException`.
+- **Single-Flight Token Refresh** — Clients that share a `DfHttpClientConfig` share its credentials and any in-flight refresh. Callback failures propagate as their original exceptions. A refresh that exceeds the 20-second deadline completes with a `TimeoutException`.
 - **Exponential Backoff with Jitter**: Retry logic for gateway/server errors (502, 503, 504) to reduce server strain and increase success rates.
 - **Decoupled Connectivity Logic**: Inject your own internet connection checks, making the client highly testable and adaptable to custom VPN or firewall environments.
 - **Stream-Based Status**: Real-time broadcast stream (`onConnectivityChanged`) to notify your UI when the device goes offline or comes back online.
@@ -36,7 +36,7 @@ final config = DfHttpClientConfig(
   headers: {
     'Accept': 'application/json',
   },
-  // This is called automatically when a 401 is detected or token expires
+  // Called when the configured bearer JWT has expired
   refreshToken: () async {
     final result = await myAuthService.refresh();
     return Success(result.accessToken);
@@ -50,6 +50,10 @@ Pass the configuration to the DfApiClient. You can also inject a custom http.Cli
 ```dart
 final apiClient = DfApiClient(httpApiConfig: config);
 ```
+
+Use one config per authentication session and share it across clients that use the same credentials. Update `config.headers` or call `config.removeAuthorization()` to change or clear the default credential. The config owns its header map. If authentication changes in an external store while the header and callback stay the same, call `config.invalidateAuthenticationSession()`. Requests still waiting to send or retry under the old session fail with `AuthenticationSessionChangedException`. The refresh callback owns any writes it makes to an external token store.
+
+Interceptors edit a header snapshot for each request attempt. If an interceptor supplies its own authorization value, it manages that credential’s refresh.
 
 ### 4. Make Your First Call
 Use the built-in HTTP methods. df_http handles JSON encoding and common error retries under the hood.
