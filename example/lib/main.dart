@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:developer';
 
 import 'package:df_http/df_http.dart';
 import 'package:flutter/material.dart';
@@ -28,6 +27,7 @@ class _ExampleAppState extends State<ExampleApp> {
     apiConfig = DfHttpClientConfig(
       baseApiUrl: "https://api.sampleapis.com/",
       maxRetryAttempts: 7,
+      telemetryRoutes: const {'/coffee/hot': 'coffee.hot'},
     );
     httpApi = DfApiClient(httpApiConfig: apiConfig);
     super.initState();
@@ -36,12 +36,16 @@ class _ExampleAppState extends State<ExampleApp> {
   //API Call
   //Instead of the List<dynamic> in Result should be model class, this is used just for an example API call
   Future<Result<List<dynamic>, Exception>> getHotCoffee() async {
-    var res = await httpApi.get('coffee/hot');
-
-    if (res?.statusCode == 200 && res?.body != null) {
-      return Success(jsonDecode(res!.body));
+    try {
+      final response = await httpApi.get('coffee/hot');
+      if (response != null && response.statusCode == 200) {
+        final decoded = jsonDecode(response.body);
+        if (decoded is List<dynamic>) return Success(decoded);
+      }
+    } on Exception {
+      return Failure(Exception('Could not load hot coffee'));
     }
-    return Failure(Exception("No hot coffee found"));
+    return Failure(Exception('No hot coffee found'));
   }
 
   void onGetHotCoffeePress() async {
@@ -58,8 +62,7 @@ class _ExampleAppState extends State<ExampleApp> {
           hotCoffeeImage = value[0]['image'];
         });
         break;
-      case Failure(exception: final exception):
-        log(exception.toString());
+      case Failure():
         setState(() {
           isLoadingCoffee = false;
         });
